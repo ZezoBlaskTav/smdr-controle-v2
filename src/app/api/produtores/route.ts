@@ -2,152 +2,208 @@ import { NextResponse } from "next/server";
 import { Pool } from "pg";
 
 /**
- * Configuração da conexão com o banco de dados físico PostgreSQL.
+ * CONFIGURAÇÃO DE CONEXÃO COM O BANCO DE DADOS POSTGRESQL
+ * Utiliza o driver 'pg' para conectar ao banco de dados físico local.
  */
 const poolDeConexaoComPostgresLocal = new Pool({
   user: "postgres",
   host: "localhost",
   database: "smdr-db",
-  password: "sua_senha_aqui", // substitua pela sua senha do pgAdmin 4
+  password: "sua_senha_aqui", // Certifique-se de manter sua senha configurada corretamente
   port: 5432,
 });
 
 /**
- * FUNÇÃO GET: Lista todos os produtores cadastrados.
+ * FUNÇÃO GET: Recupera a lista de todos os produtores rurais.
+ * Retorna os registros ordenados alfabeticamente pelo nome.
  */
 export async function GET() {
   try {
-    const consultaSql = "SELECT * FROM produtores ORDER BY nome ASC";
-    const resultado = await poolDeConexaoComPostgresLocal.query(consultaSql);
-    return NextResponse.json(resultado.rows);
-  } catch (erro: any) {
+    const consultaSqlParaListagem =
+      "SELECT * FROM produtores ORDER BY nome ASC";
+    const resultadoDaConsulta = await poolDeConexaoComPostgresLocal.query(
+      consultaSqlParaListagem,
+    );
+
+    return NextResponse.json(resultadoDaConsulta.rows);
+  } catch (erroDuranteLeitura) {
+    console.error(
+      "Erro ao buscar produtores no banco físico:",
+      erroDuranteLeitura,
+    );
     return NextResponse.json(
-      { erro: "Falha ao buscar produtores." },
+      { erro: "Falha ao sincronizar lista de produtores." },
       { status: 500 },
     );
   }
 }
 
 /**
- * FUNÇÃO POST: Cadastra um novo produtor.
- * TRATAMENTO: Verifica se o CPF já existe para evitar erro de sistema.
+ * FUNÇÃO POST: Realiza o cadastro de um novo produtor rural.
+ * Inclui o tratamento para evitar CPFs duplicados.
  */
-export async function POST(requisicao: Request) {
+export async function POST(requisicaoDeCadastro: Request) {
   try {
-    const dados = await requisicao.json();
-    const { nome, cpf, rua_localidade, bairro, distrito, coordenadas } = dados;
+    const dadosRecebidosNoCorpo = await requisicaoDeCadastro.json();
+    const {
+      nome,
+      cpf,
+      rua_localidade,
+      bairro,
+      distrito,
+      coordenadas,
+      telefone,
+    } = dadosRecebidosNoCorpo;
 
-    const instrucaoSql = `
-      INSERT INTO produtores (nome, cpf, rua_localidade, bairro, distrito, coordenadas)
-      VALUES ($1, $2, $3, $4, $5, $6)
+    const comandoSqlInserir = `
+      INSERT INTO produtores (nome, cpf, rua_localidade, bairro, distrito, coordenadas, telefone)
+      VALUES ($1, $2, $3, $4, $5, $6, $7)
       RETURNING id
     `;
 
-    const valores = [
+    const valoresParaInsercao = [
       nome.toUpperCase(),
       cpf,
       rua_localidade.toUpperCase(),
       bairro.toUpperCase(),
-      distrito,
+      distrito.toUpperCase(),
       coordenadas,
+      telefone,
     ];
 
-    const resultado = await poolDeConexaoComPostgresLocal.query(
-      instrucaoSql,
-      valores,
+    const resultadoInsercao = await poolDeConexaoComPostgresLocal.query(
+      comandoSqlInserir,
+      valoresParaInsercao,
     );
+
     return NextResponse.json(
-      { sucesso: true, id: resultado.rows[0].id },
+      { sucesso: true, id: resultadoInsercao.rows[0].id },
       { status: 201 },
     );
-  } catch (erro: any) {
-    // TRATAMENTO DO ERRO DE CPF DUPLICADO (CÓDIGO 23505 DO POSTGRES)
-    if (erro.code === "23505") {
+  } catch (erroNoCadastro: any) {
+    // Código de erro 23505 indica violação de chave única (CPF já existente)
+    if (erroNoCadastro.code === "23505") {
       return NextResponse.json(
-        { erro: "ATENÇÃO: JÁ EXISTE UM PRODUTOR CADASTRADO COM ESTE CPF." },
+        { erro: "ESTE CPF JÁ ESTÁ VINCULADO A OUTRO PRODUTOR NO SISTEMA." },
         { status: 400 },
       );
     }
 
-    console.error("ERRO AO CADASTRAR PRODUTOR:", erro.message);
+    console.error("Erro interno ao inserir produtor:", erroNoCadastro.message);
     return NextResponse.json(
-      { erro: "Erro interno no banco de dados." },
+      { erro: "Falha ao gravar os dados no banco de dados físico." },
       { status: 500 },
     );
   }
 }
 
 /**
- * FUNÇÃO PUT: Atualiza os dados de um produtor existente.
+ * FUNÇÃO PUT: Atualiza os dados de um produtor rural existente.
+ * Realiza a limpeza do ID recebido via URL para garantir integridade.
  */
-export async function PUT(requisicao: Request) {
+export async function PUT(requisicaoDeAtualizacao: Request) {
   try {
-    const url = new URL(requisicao.url);
-    const id = url.searchParams.get("id");
-    const dados = await requisicao.json();
-    const { nome, cpf, rua_localidade, bairro, distrito, coordenadas } = dados;
+    const objetoUrl = new URL(requisicaoDeAtualizacao.url);
+    const idBruto = objetoUrl.searchParams.get("id");
 
-    if (!id)
-      return NextResponse.json({ erro: "ID não fornecido." }, { status: 400 });
+    if (!idBruto) {
+      return NextResponse.json(
+        { erro: "O identificador (ID) não foi localizado." },
+        { status: 400 },
+      );
+    }
 
-    const instrucaoSql = `
+    // Limpeza de segurança: Remove qualquer caractere que não seja número (ex: remove o ":1")
+    const idIdentificadoLimpo = idBruto.replace(/\D/g, "");
+
+    const dadosParaAtualizar = await requisicaoDeAtualizacao.json();
+    const {
+      nome,
+      cpf,
+      rua_localidade,
+      bairro,
+      distrito,
+      coordenadas,
+      telefone,
+    } = dadosParaAtualizar;
+
+    const comandoSqlAtualizar = `
       UPDATE produtores 
-      SET nome = $1, cpf = $2, rua_localidade = $3, bairro = $4, distrito = $5, coordenadas = $6
-      WHERE id = $7
+      SET nome = $1, cpf = $2, rua_localidade = $3, bairro = $4, distrito = $5, coordenadas = $6, telefone = $7
+      WHERE id = $8
     `;
 
-    const valores = [
+    const valoresParaAtualizacao = [
       nome.toUpperCase(),
       cpf,
       rua_localidade.toUpperCase(),
       bairro.toUpperCase(),
-      distrito,
+      distrito.toUpperCase(),
       coordenadas,
-      id,
+      telefone,
+      idIdentificadoLimpo,
     ];
 
-    await poolDeConexaoComPostgresLocal.query(instrucaoSql, valores);
+    await poolDeConexaoComPostgresLocal.query(
+      comandoSqlAtualizar,
+      valoresParaAtualizacao,
+    );
+
     return NextResponse.json({
       sucesso: true,
-      mensagem: "Dados atualizados com sucesso!",
+      mensagem: "O cadastro foi atualizado com sucesso!",
     });
-  } catch (erro: any) {
-    // TRATAMENTO DO ERRO DE CPF DUPLICADO NA ATUALIZAÇÃO
-    if (erro.code === "23505") {
+  } catch (erroNaAtualizacao: any) {
+    if (erroNaAtualizacao.code === "23505") {
       return NextResponse.json(
-        { erro: "ESTE CPF JÁ PERTENCE A OUTRO PRODUTOR NO BANCO DE DADOS." },
+        { erro: "CONFLITO: O CPF INFORMADO JÁ PERTENCE A OUTRO CADASTRO." },
         { status: 400 },
       );
     }
 
-    console.error("ERRO AO ATUALIZAR PRODUTOR:", erro.message);
+    console.error(
+      "Erro crítico na atualização de produtor:",
+      erroNaAtualizacao.message,
+    );
     return NextResponse.json(
-      { erro: "Falha na atualização do registro." },
+      { erro: "Erro ao processar a atualização no servidor local." },
       { status: 500 },
     );
   }
 }
 
 /**
- * FUNÇÃO DELETE: Remove um produtor.
+ * FUNÇÃO DELETE: Remove o registro de um produtor do banco de dados.
  */
-export async function DELETE(requisicao: Request) {
+export async function DELETE(requisicaoDeRemocao: Request) {
   try {
-    const url = new URL(requisicao.url);
-    const id = url.searchParams.get("id");
+    const objetoUrlDeRemocao = new URL(requisicaoDeRemocao.url);
+    const idParaRemover = objetoUrlDeRemocao.searchParams.get("id");
 
-    if (!id)
-      return NextResponse.json({ erro: "ID não fornecido." }, { status: 400 });
+    if (!idParaRemover) {
+      return NextResponse.json(
+        { erro: "ID para exclusão não foi informado." },
+        { status: 400 },
+      );
+    }
+
+    // Limpeza de segurança no ID de exclusão
+    const idParaRemoverLimpo = idParaRemover.replace(/\D/g, "");
 
     await poolDeConexaoComPostgresLocal.query(
       "DELETE FROM produtores WHERE id = $1",
-      [id],
+      [idParaRemoverLimpo],
     );
-    return NextResponse.json({ sucesso: true, mensagem: "Produtor removido." });
-  } catch (erro: any) {
+
+    return NextResponse.json({
+      sucesso: true,
+      mensagem: "Registro removido do sistema.",
+    });
+  } catch (erroNaExclusao: any) {
+    console.error("Erro ao excluir produtor:", erroNaExclusao.message);
     return NextResponse.json(
       {
-        erro: "Erro ao excluir: verifique se este produtor possui O.S. vinculada.",
+        erro: "Não foi possível excluir: Verifique se existem ordens de serviço vinculadas a este produtor.",
       },
       { status: 500 },
     );

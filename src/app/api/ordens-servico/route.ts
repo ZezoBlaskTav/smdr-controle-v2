@@ -2,14 +2,14 @@ import { NextResponse } from "next/server";
 import { Pool } from "pg";
 
 /**
- * Configuração da conexão com o banco de dados físico PostgreSQL da Secretaria.
- * O Pool gerencia o limite de conexões simultâneas para manter a estabilidade do sistema local.
+ * CONFIGURAÇÃO DA CONEXÃO COM O BANCO DE DADOS POSTGRESQL
+ * O Pool gerencia as conexões com o servidor físico da Secretaria Municipal de Desenvolvimento Rural.
  */
-const poolDeConexaoComPostgresLocal = new Pool({
+const poolDeConexaoSdrCamaqua = new Pool({
   user: "postgres",
   host: "localhost",
   database: "smdr-db",
-  password: "sua_senha_aqui", // Certifique-se de inserir a senha do seu pgAdmin 4 aqui
+  password: "sua_senha_aqui", // Certifique-se de inserir a senha correta do seu pgAdmin 4
   port: 5432,
   max: 20,
   idleTimeoutMillis: 30000,
@@ -17,52 +17,41 @@ const poolDeConexaoComPostgresLocal = new Pool({
 });
 
 /**
- * 1. FUNÇÃO GET: Recupera a lista completa de Ordens de Serviço.
- * ALTERAÇÃO: Realiza um JOIN com a tabela de produtores para trazer as coordenadas
- * e localizações atualizadas em tempo real, corrigindo dados antigos.
+ * 1. FUNÇÃO GET: Recupera a lista completa de Ordens de Serviço para o Dashboard e Histórico.
+ * Realiza um JOIN com a tabela de produtores para garantir dados de localização atualizados.
  */
 export async function GET() {
   try {
     const instrucaoSqlDeBusca = `
       SELECT 
-        os.id, 
-        os.nome_produtor, 
-        os.nome_maquina, 
-        os.nome_da_atividade, 
-        os.status, 
-        os.data_abertura, 
-        os.caminho_anexo_pdf, 
-        os.possui_ipm,
-        -- COALESCE prioriza o dado atualizado do cadastro (tabela produtores)
-        -- Caso o produtor tenha sido excluído ou não tenha dado, mantém o que foi gravado na O.S.
-        COALESCE(p.rua_localidade, os.localidade_produtor) as localidade_produtor,
-        COALESCE(p.bairro, os.bairro_produtor) as bairro_produtor,
-        COALESCE(p.coordenadas, os.coordenadas_produtor) as coordenadas_produtor
-      FROM ordens_servico os
-      LEFT JOIN produtores p ON os.produtor_id = p.id
+        ordens_servico.*,
+        COALESCE(produtores.rua_localidade, ordens_servico.localidade_produtor) as localidade_produtor,
+        COALESCE(produtores.bairro, ordens_servico.bairro_produtor) as bairro_produtor,
+        COALESCE(produtores.coordenadas, ordens_servico.coordenadas_produtor) as coordenadas_produtor
+      FROM ordens_servico
+      LEFT JOIN produtores ON ordens_servico.produtor_id = produtores.id
       ORDER BY 
         CASE 
-          WHEN TRIM(UPPER(os.status)) = 'EM ANDAMENTO' THEN 1 
+          WHEN TRIM(UPPER(ordens_servico.status)) = 'EM ANDAMENTO' THEN 1 
           ELSE 2 
         END, 
-        os.data_abertura DESC, 
-        os.id DESC
+        ordens_servico.data_abertura DESC
     `;
 
-    const resultadoDaConsultaNoBanco =
-      await poolDeConexaoComPostgresLocal.query(instrucaoSqlDeBusca);
+    const resultadoDaConsulta =
+      await poolDeConexaoSdrCamaqua.query(instrucaoSqlDeBusca);
 
-    // Retorna os dados para o Dashboard processar
-    return NextResponse.json(resultadoDaConsultaNoBanco.rows);
+    // Retorna a lista de registros para os componentes da interface
+    return NextResponse.json(resultadoDaConsulta.rows);
   } catch (erroDeLeituraNoBanco: any) {
     console.error(
-      "ERRO AO BUSCAR ORDENS DE SERVIÇO NO POSTGRES:",
+      "ERRO AO BUSCAR ORDENS DE SERVIÇO NO POSTGRESQL:",
       erroDeLeituraNoBanco.message,
     );
 
     return NextResponse.json(
       {
-        erro: "Falha ao carregar a lista de serviços do banco físico.",
+        erro: "Falha técnica ao carregar a lista de serviços do servidor local.",
         detalhes: erroDeLeituraNoBanco.message,
       },
       { status: 500 },
@@ -71,11 +60,12 @@ export async function GET() {
 }
 
 /**
- * 2. FUNÇÃO POST: Registra uma nova Ordem de Serviço (O.S.) no banco de dados.
+ * 2. FUNÇÃO POST: Registra uma Nova Ordem de Serviço (O.S.) no banco de dados.
+ * Esta função corrige o erro 404 ao tentar salvar um novo atendimento.
  */
-export async function POST(requisicao: Request) {
+export async function POST(requisicaoDeDados: Request) {
   try {
-    const dadosRecebidosDoFormulario = await requisicao.json();
+    const dadosRecebidosParaNovaOrdem = await requisicaoDeDados.json();
 
     const {
       produtor_id,
@@ -91,7 +81,7 @@ export async function POST(requisicao: Request) {
       descricao,
       caminho_anexo_pdf,
       possui_ipm,
-    } = dadosRecebidosDoFormulario;
+    } = dadosRecebidosParaNovaOrdem;
 
     const instrucaoSqlDeInsercao = `
       INSERT INTO ordens_servico (
@@ -115,8 +105,8 @@ export async function POST(requisicao: Request) {
       RETURNING id
     `;
 
-    // Tratamento para evitar o erro "No number after minus sign" no GPS
-    const gpsTratado =
+    // Limpeza das coordenadas de GPS para evitar erros de formatação
+    const coordenadasTratadas =
       coordenadas_produtor && coordenadas_produtor.trim() !== "-"
         ? coordenadas_produtor.trim()
         : null;
@@ -130,7 +120,7 @@ export async function POST(requisicao: Request) {
       localidade_produtor
         ? String(localidade_produtor).trim().toUpperCase()
         : null,
-      gpsTratado,
+      coordenadasTratadas,
       distrito,
       maquina_id,
       String(nome_maquina || "")
@@ -145,28 +135,27 @@ export async function POST(requisicao: Request) {
       possui_ipm || false,
     ];
 
-    const resultadoDaOperacaoNoBanco =
-      await poolDeConexaoComPostgresLocal.query(
-        instrucaoSqlDeInsercao,
-        valoresParaGravarNoBanco,
-      );
+    const resultadoDaOperacao = await poolDeConexaoSdrCamaqua.query(
+      instrucaoSqlDeInsercao,
+      valoresParaGravarNoBanco,
+    );
 
     return NextResponse.json(
       {
         sucesso: true,
-        identificador: resultadoDaOperacaoNoBanco.rows[0].id,
+        identificador: resultadoDaOperacao.rows[0].id,
       },
       { status: 201 },
     );
   } catch (erroDeGravacaoNoBanco: any) {
     console.error(
-      "ERRO AO SALVAR O.S. NO POSTGRES:",
+      "ERRO AO SALVAR ORDEM DE SERVIÇO NO POSTGRESQL:",
       erroDeGravacaoNoBanco.message,
     );
 
     return NextResponse.json(
       {
-        erro: "Falha ao registrar Ordem de Serviço no servidor local.",
+        erro: "Falha ao registrar a Ordem de Serviço no servidor da Secretaria.",
         detalhes: erroDeGravacaoNoBanco.message,
       },
       { status: 500 },
@@ -175,72 +164,38 @@ export async function POST(requisicao: Request) {
 }
 
 /**
- * 3. FUNÇÃO PATCH: Atualiza o status de uma Ordem de Serviço para 'CONCLUÍDO'.
+ * 3. FUNÇÃO DELETE: Remove permanentemente uma Ordem de Serviço do servidor físico.
  */
-export async function PATCH(requisicao: Request) {
+export async function DELETE(requisicaoDeExclusao: Request) {
   try {
-    const dadosParaAtualizacao = await requisicao.json();
-    const { id } = dadosParaAtualizacao;
+    const { searchParams } = new URL(requisicaoDeExclusao.url);
+    const identificadorParaRemover = searchParams.get("id");
 
-    if (!id) {
+    if (!identificadorParaRemover) {
       return NextResponse.json(
         { erro: "O identificador da O.S. não foi fornecido." },
         { status: 400 },
       );
     }
 
-    const instrucaoSqlDeConclusao = `
-      UPDATE ordens_servico 
-      SET status = 'CONCLUÍDO' 
-      WHERE id = $1
-    `;
-
-    await poolDeConexaoComPostgresLocal.query(instrucaoSqlDeConclusao, [id]);
-
-    return NextResponse.json({
-      sucesso: true,
-      mensagem: "Serviço finalizado com sucesso no banco de dados!",
-    });
-  } catch (erroDeAtualizacaoNoBanco: any) {
-    console.error("ERRO AO FINALIZAR O.S.:", erroDeAtualizacaoNoBanco.message);
-
-    return NextResponse.json(
-      { erro: "Falha ao atualizar o status do serviço." },
-      { status: 500 },
-    );
-  }
-}
-
-/**
- * 4. FUNÇÃO DELETE: Remove permanentemente uma Ordem de Serviço.
- */
-export async function DELETE(requisicao: Request) {
-  try {
-    const { searchParams } = new URL(requisicao.url);
-    const identificadorParaExclusao = searchParams.get("id");
-
-    if (!identificadorParaExclusao) {
-      return NextResponse.json(
-        { erro: "ID não fornecido para exclusão." },
-        { status: 400 },
-      );
-    }
-
     const instrucaoSqlDeExclusao = "DELETE FROM ordens_servico WHERE id = $1";
 
-    await poolDeConexaoComPostgresLocal.query(instrucaoSqlDeExclusao, [
-      identificadorParaExclusao,
+    await poolDeConexaoSdrCamaqua.query(instrucaoSqlDeExclusao, [
+      identificadorParaRemover,
     ]);
 
     return NextResponse.json({
       sucesso: true,
-      mensagem: "Removido com sucesso.",
+      mensagem: "O registro foi removido com sucesso do banco de dados local.",
     });
   } catch (erroDeExclusaoNoBanco: any) {
-    console.error("ERRO AO EXCLUIR O.S.:", erroDeExclusaoNoBanco.message);
+    console.error(
+      "ERRO AO EXCLUIR ORDEM DE SERVIÇO:",
+      erroDeExclusaoNoBanco.message,
+    );
 
     return NextResponse.json(
-      { erro: "Falha técnica ao excluir o registro do servidor local." },
+      { erro: "Falha técnica ao tentar excluir o registro do servidor local." },
       { status: 500 },
     );
   }
