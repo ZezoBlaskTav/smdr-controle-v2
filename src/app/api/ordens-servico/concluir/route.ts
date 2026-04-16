@@ -1,216 +1,135 @@
 import { NextResponse } from "next/server";
 import { Pool } from "pg";
+import { writeFile, mkdir } from "fs/promises";
+import path from "path";
 
 /**
  * CONFIGURAÇÃO DA CONEXÃO COM O BANCO DE DADOS POSTGRESQL
- * O Pool de conexões é utilizado para garantir a estabilidade do servidor físico da Secretaria.
+ * O Pool de conexões é essencial para manter a estabilidade do servidor físico da Secretaria.
  */
 const poolDeConexaoSdrCamaqua = new Pool({
   user: "postgres",
   host: "localhost",
   database: "smdr-db",
-  password: "sua_senha_aqui", // Substitua pela senha configurada no seu pgAdmin 4
+  password: "sua_senha_aqui", // Substitua pela sua senha real configurada no pgAdmin 4
   port: 5432,
-  max: 20,
-  idleTimeoutMillis: 30000,
-  connectionTimeoutMillis: 2000,
 });
 
 /**
- * 1. FUNÇÃO GET: Recupera a lista completa de Ordens de Serviço (O.S.).
- * Realiza um JOIN com a tabela de produtores para garantir que as coordenadas
- * e localizações estejam sempre atualizadas conforme o cadastro mais recente.
- */
-export async function GET() {
-  try {
-    const instrucaoSqlDeBusca = `
-      SELECT 
-        os.id, 
-        os.nome_produtor, 
-        os.nome_maquina, 
-        os.nome_da_atividade, 
-        os.status, 
-        os.data_abertura, 
-        os.data_conclusao,
-        os.caminho_anexo_pdf, 
-        os.caminho_ficha_assinada,
-        os.horimetro_inicial,
-        os.horimetro_final,
-        os.total_horas,
-        os.possui_ipm,
-        -- O COALESCE garante que se o produtor tiver dados novos no cadastro, estes prevaleçam
-        COALESCE(p.rua_localidade, os.localidade_produtor) as localidade_produtor,
-        COALESCE(p.bairro, os.bairro_produtor) as bairro_produtor,
-        COALESCE(p.coordenadas, os.coordenadas_produtor) as coordenadas_produtor
-      FROM ordens_servico os
-      LEFT JOIN produtores p ON os.produtor_id = p.id
-      ORDER BY 
-        CASE 
-          WHEN TRIM(UPPER(os.status)) = 'EM ANDAMENTO' THEN 1 
-          ELSE 2 
-        END, 
-        os.data_abertura DESC, 
-        os.id DESC
-    `;
-
-    const resultadoDaConsultaNoBanco =
-      await poolDeConexaoSdrCamaqua.query(instrucaoSqlDeBusca);
-
-    // Retorna os registros encontrados para o Dashboard e para o Histórico
-    return NextResponse.json(resultadoDaConsultaNoBanco.rows);
-  } catch (erroDeLeituraNoBanco: any) {
-    console.error(
-      "ERRO AO BUSCAR ORDENS DE SERVIÇO NO POSTGRESQL:",
-      erroDeLeituraNoBanco.message,
-    );
-
-    return NextResponse.json(
-      {
-        erro: "Falha técnica ao carregar a lista de serviços do servidor local.",
-        detalhes: erroDeLeituraNoBanco.message,
-      },
-      { status: 500 },
-    );
-  }
-}
-
-/**
- * 2. FUNÇÃO POST: Registra uma Nova Ordem de Serviço (O.S.) no sistema.
- * Esta função é responsável por receber os dados do formulário de abertura e gravar no banco físico.
+ * FUNÇÃO POST: Realiza o encerramento da Ordem de Serviço (O.S.).
+ * Esta função trata o upload da ficha digitalizada, limpa dados corrompidos de GPS
+ * e atualiza o status para 'CONCLUÍDO' com a data real da execução.
  */
 export async function POST(requisicaoDeDados: Request) {
   try {
-    const dadosRecebidosParaNovaOs = await requisicaoDeDados.json();
+    const dadosDoFormulario = await requisicaoDeDados.formData();
 
-    const {
-      produtor_id,
-      nome_produtor,
-      bairro_produtor,
-      localidade_produtor,
-      coordenadas_produtor,
-      distrito,
-      maquina_id,
-      nome_maquina,
-      servico_id,
-      nome_da_atividade,
-      descricao,
-      caminho_anexo_pdf,
-      possui_ipm,
-    } = dadosRecebidosParaOs;
+    // Captura de todos os campos enviados pelo formulário de encerramento
+    const identificadorDaOs = dadosDoFormulario.get("id");
+    const dataDaExecucaoReal = dadosDoFormulario.get("data_conclusao");
+    const valorHorimetroInicial = dadosDoFormulario.get("horimetro_inicial");
+    const valorHorimetroFinal = dadosDoFormulario.get("horimetro_final");
+    const calculoTotalDeHoras = dadosDoFormulario.get("total_horas");
+    const arquivoFichaDigitalizada = dadosDoFormulario.get(
+      "arquivo_ficha",
+    ) as File;
 
-    const instrucaoSqlDeInsercao = `
-      INSERT INTO ordens_servico (
-        produtor_id, 
-        nome_produtor, 
-        bairro_produtor, 
-        localidade_produtor, 
-        coordenadas_produtor, 
-        distrito, 
-        maquina_id, 
-        nome_maquina, 
-        servico_id, 
-        nome_da_atividade, 
-        descricao, 
-        status, 
-        data_abertura, 
-        caminho_anexo_pdf, 
-        possui_ipm
-      ) 
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'EM ANDAMENTO', NOW(), $12, $13) 
-      RETURNING id
-    `;
-
-    // Tratamento para evitar falhas de formatação nas coordenadas de GPS
-    const coordenadasTratadas =
-      coordenadas_produtor && coordenadas_produtor.trim() !== "-"
-        ? coordenadas_produtor.trim()
-        : null;
-
-    const valoresParaGravarNoBanco = [
-      produtor_id,
-      String(nome_produtor || "")
-        .trim()
-        .toUpperCase(),
-      bairro_produtor ? String(bairro_produtor).trim().toUpperCase() : null,
-      localidade_produtor
-        ? String(localidade_produtor).trim().toUpperCase()
-        : null,
-      coordenadasTratadas,
-      distrito,
-      maquina_id,
-      String(nome_maquina || "")
-        .trim()
-        .toUpperCase(),
-      servico_id,
-      String(nome_da_atividade || "")
-        .trim()
-        .toUpperCase(),
-      descricao,
-      caminho_anexo_pdf,
-      possui_ipm || false,
-    ];
-
-    const resultadoDaOperacaoNoBanco = await poolDeConexaoSdrCamaqua.query(
-      instrucaoSqlDeInsercao,
-      valoresParaGravarNoBanco,
-    );
-
-    return NextResponse.json(
-      {
-        sucesso: true,
-        identificador: resultadoDaOperacaoNoBanco.rows[0].id,
-      },
-      { status: 201 },
-    );
-  } catch (erroDeGravacaoNoBanco: any) {
-    console.error(
-      "ERRO AO SALVAR ORDEM DE SERVIÇO NO POSTGRESQL:",
-      erroDeGravacaoNoBanco.message,
-    );
-
-    return NextResponse.json(
-      {
-        erro: "Falha ao registrar a Ordem de Serviço no servidor da Secretaria.",
-        detalhes: erroDeGravacaoNoBanco.message,
-      },
-      { status: 500 },
-    );
-  }
-}
-
-/**
- * 3. FUNÇÃO DELETE: Remove permanentemente uma Ordem de Serviço do banco de dados.
- */
-export async function DELETE(requisicaoDeExclusao: Request) {
-  try {
-    const { searchParams } = new URL(requisicaoDeExclusao.url);
-    const identificadorParaExcluir = searchParams.get("id");
-
-    if (!identificadorParaExcluir) {
+    // Validação básica de presença de dados obrigatórios
+    if (
+      !identificadorDaOs ||
+      !arquivoFichaDigitalizada ||
+      !dataDaExecucaoReal
+    ) {
       return NextResponse.json(
-        { erro: "O identificador (ID) não foi fornecido para a exclusão." },
+        {
+          erro: "Dados obrigatórios ausentes: Identificador, Data de Execução ou Arquivo da Ficha.",
+        },
         { status: 400 },
       );
     }
 
-    const instrucaoSqlDeExclusao = "DELETE FROM ordens_servico WHERE id = $1";
+    // --- ETAPA 1: GESTÃO DE ARQUIVOS (UPLOAD) ---
+    const bytesDoArquivo = await arquivoFichaDigitalizada.arrayBuffer();
+    const bufferParaGravacao = Buffer.from(bytesDoArquivo);
 
-    await poolDeConexaoSdrCamaqua.query(instrucaoSqlDeExclusao, [
-      identificadorParaExcluir,
-    ]);
+    // Define o caminho físico dentro da estrutura do projeto Next.js
+    const diretorioDeUploads = path.join(process.cwd(), "public", "uploads");
 
+    // Certifica-se de que a pasta de destino existe no servidor local
+    try {
+      await mkdir(diretorioDeUploads, { recursive: true });
+    } catch (erroAoCriarDiretorio) {
+      // O diretório já existe ou não pode ser criado
+    }
+
+    // Gera um nome exclusivo para o arquivo para evitar substituições acidentais
+    const nomeUnicoDoArquivo = `${Date.now()}_${arquivoFichaDigitalizada.name.replace(/\s+/g, "_")}`;
+    const caminhoCompletoNoDisco = path.join(
+      diretorioDeUploads,
+      nomeUnicoDoArquivo,
+    );
+    const caminhoPublicoParaOBanco = `/uploads/${nomeUnicoDoArquivo}`;
+
+    // Escreve o arquivo fisicamente no disco rígido do servidor
+    await writeFile(caminhoCompletoNoDisco, bufferParaGravacao);
+
+    // --- ETAPA 2: CORREÇÃO DE DADOS DE GPS (SOLUÇÃO PARA ERRO DE JSON) ---
+    // Remove qualquer caractere inválido (como apenas um hífen '-') da coluna de coordenadas
+    // que possa estar travando o processamento do PostgreSQL nesta O.S. específica.
+    await poolDeConexaoSdrCamaqua.query(
+      `
+      UPDATE ordens_servico 
+      SET coordenadas_produtor = NULL 
+      WHERE id = $1 AND (coordenadas_produtor = '-' OR coordenadas_produtor = '' OR coordenadas_produtor = ' ')
+    `,
+      [identificadorDaOs],
+    );
+
+    // --- ETAPA 3: ATUALIZAÇÃO FINAL DO REGISTRO NO BANCO DE DADOS ---
+    const instrucaoSqlDeEncerramento = `
+      UPDATE ordens_servico 
+      SET 
+        status = 'CONCLUÍDO',
+        data_conclusao = $1,
+        horimetro_inicial = $2,
+        horimetro_final = $3,
+        total_horas = $4,
+        caminho_ficha_assinada = $5
+      WHERE id = $6
+    `;
+
+    const valoresParaPersistencia = [
+      dataDaExecucaoReal, // $1: Data informada no formulário (retroativa ou atual)
+      valorHorimetroInicial, // $2: Leitura inicial da máquina
+      valorHorimetroFinal, // $3: Leitura final da máquina
+      calculoTotalDeHoras, // $4: Diferença calculada
+      caminhoPublicoParaOBanco, // $5: Link para o arquivo salvo
+      identificadorDaOs, // $6: ID da Ordem de Serviço
+    ];
+
+    await poolDeConexaoSdrCamaqua.query(
+      instrucaoSqlDeEncerramento,
+      valoresParaPersistencia,
+    );
+
+    // Retorno de sucesso para a interface do usuário
     return NextResponse.json({
       sucesso: true,
-      mensagem: "O registro foi removido com sucesso do banco de dados físico.",
+      mensagem:
+        "O atendimento foi encerrado com sucesso e os dados técnicos foram arquivados.",
     });
-  } catch (erroDeExclusaoNoBanco: any) {
+  } catch (erroCriticoNoServidor: any) {
+    // Log detalhado no terminal para monitoramento do Técnico Agrícola / Desenvolvedor
     console.error(
-      "ERRO AO EXCLUIR ORDEM DE SERVIÇO:",
-      erroDeExclusaoNoBanco.message,
+      "FALHA NO PROCESSAMENTO DA CONCLUSÃO DA O.S.:",
+      erroCriticoNoServidor.message,
     );
 
     return NextResponse.json(
-      { erro: "Falha técnica ao tentar excluir o registro do servidor local." },
+      {
+        erro: "Ocorreu uma falha interna ao tentar finalizar a Ordem de Serviço.",
+        detalhes: erroCriticoNoServidor.message,
+      },
       { status: 500 },
     );
   }
